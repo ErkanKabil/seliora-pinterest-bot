@@ -68,26 +68,70 @@ function selectNextPinTarget(listings, sharedProducts) {
 }
 
 // ─── Etsy API çağrıları ────────────────────────────
-async function fetchAllActiveListings() {
-  const allListings = [];
-  let offset = 0;
-  try {
-    while (true) {
+async function fetchAllActiveListings(sharedProducts = []) {
+  const headers = { 'x-api-key': ETSY_AUTH_KEY };
+  if (process.env.ETSY_ACCESS_TOKEN) {
+    headers['Authorization'] = `Bearer ${process.env.ETSY_ACCESS_TOKEN}`;
+  }
+
+  const inProgress = sharedProducts.find((sp) => !sp.completed);
+  if (inProgress) {
+    try {
       const res = await axios.get(
-        `${ETSY_API_BASE}/shops/${ETSY_SHOP_ID}/listings/active`,
-        { headers: { 'x-api-key': ETSY_AUTH_KEY }, params: { limit: 100, offset, includes: 'images' } }
+        `${ETSY_API_BASE}/listings/${inProgress.listing_id}`,
+        { headers, params: { includes: 'images' } }
       );
-      const { results, count } = res.data;
-      if (!results || results.length === 0) break;
-      allListings.push(...results);
-      if (allListings.length >= count) break;
-      offset += 100;
+      if (res.data && res.data.state === 'active') return [res.data];
+    } catch (_) {}
+  }
+
+  const completedIds = new Set(
+    sharedProducts.filter((sp) => sp.completed).map((sp) => sp.listing_id)
+  );
+  const listingsMap = new Map();
+  let totalCount = 0;
+
+  try {
+    const res = await axios.get(
+      `${ETSY_API_BASE}/shops/${ETSY_SHOP_ID}/listings/active`,
+      {
+        headers,
+        params: { limit: 100, offset: 0, sort_on: 'created', sort_order: 'desc', includes: 'images' },
+      }
+    );
+    const { results, count } = res.data;
+    totalCount = count || 0;
+    for (const item of (results || [])) listingsMap.set(item.listing_id, item);
+
+    const hasUnshared = Array.from(listingsMap.values()).some((l) => !completedIds.has(l.listing_id));
+    if (hasUnshared || listingsMap.size >= totalCount) {
+      return Array.from(listingsMap.values());
     }
   } catch (e) {
     console.error(`${c.red}❌${c.reset} Etsy API hatası:`, e.response?.data || e.message);
     process.exit(1);
   }
-  return allListings;
+
+  const fallbackSorts = [
+    { sort_on: 'created', sort_order: 'asc' },
+    { sort_on: 'price', sort_order: 'asc' },
+    { sort_on: 'price', sort_order: 'desc' },
+    { sort_on: 'updated', sort_order: 'asc' },
+    { sort_on: 'updated', sort_order: 'desc' },
+  ];
+  for (const sort of fallbackSorts) {
+    if (listingsMap.size >= totalCount) break;
+    try {
+      const res = await axios.get(
+        `${ETSY_API_BASE}/shops/${ETSY_SHOP_ID}/listings/active`,
+        { headers, params: { limit: 100, offset: 0, ...sort, includes: 'images' } }
+      );
+      const results = res.data?.results || [];
+      for (const item of results) listingsMap.set(item.listing_id, item);
+      if (results.some((l) => !completedIds.has(l.listing_id))) break;
+    } catch (_) {}
+  }
+  return Array.from(listingsMap.values());
 }
 
 async function getAllProductImages(product) {

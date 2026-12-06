@@ -167,39 +167,142 @@ function selectNextPinTarget(listings, sharedProducts) {
 // =====================================================
 
 /**
- * Etsy API v3 ile tüm aktif ürünleri sayfalama ile çeker.
+ * Etsy API v3 ile paylaşılacak hedef için gereken aktif ürünleri çeker.
+ * Tüm mağazayı sayfalayıp anonim offset (>= 100) sınırına takılmak yerine:
+ * 1) Devam eden (tamamlanmamış) bir ürün varsa doğrudan sadece o ürünü çeker.
+ * 2) Yeni ürün seçilecekse en güncel 100 aktif ürünü (offset=0, sort_on=created, desc) çeker.
+ * 3) İlk 100'ün tamamı zaten paylaşılmışsa ve mağazada 100'den fazla ürün varsa
+ *    (OAuth token varsa offset ile, yoksa alternatif sıralamalarla) paylaşılmamış ürün arar.
  */
-async function fetchAllActiveListings() {
-  const allListings = [];
-  let offset = 0;
-  const limit = 100;
+async function fetchAllActiveListings(sharedProducts = []) {
+  const headers = { 'x-api-key': ETSY_AUTH_KEY };
+  if (process.env.ETSY_ACCESS_TOKEN) {
+    headers['Authorization'] = `Bearer ${process.env.ETSY_ACCESS_TOKEN}`;
+  }
 
-  console.log('📦 Etsy mağazasından aktif ürünler çekiliyor...');
+  console.log('📦 Etsy mağazasından hedef ürün bilgisi çekiliyor...');
+
+  // 1) Devam eden ürün varsa doğrudan listing_id ile çek (tek istek)
+  const inProgress = sharedProducts.find((sp) => !sp.completed);
+  if (inProgress) {
+    try {
+      const url = `${ETSY_API_BASE}/listings/${inProgress.listing_id}`;
+      const response = await axios.get(url, {
+        headers,
+        params: { includes: 'images' },
+      });
+      const listing = response.data;
+      if (listing && listing.state === 'active') {
+        console.log(`✅ Devam eden ürün doğrudan çekildi (ID: ${listing.listing_id}).`);
+        return [listing];
+      }
+      console.log(`⚠️  Devam eden ürün (ID: ${inProgress.listing_id}) aktif değil, yeni ürün aranıyor...`);
+    } catch (error) {
+      console.warn(`⚠️  Devam eden ürün çekilemedi (ID: ${inProgress.listing_id}):`, error.response?.data?.error || error.message);
+    }
+  }
+
+  // 2) En güncel 100 aktif ürünü çek (offset=0)
+  const completedIds = new Set(
+    sharedProducts.filter((sp) => sp.completed).map((sp) => sp.listing_id)
+  );
+  const listingsMap = new Map();
+  let totalCount = 0;
 
   try {
-    while (true) {
-      const url = `${ETSY_API_BASE}/shops/${ETSY_SHOP_ID}/listings/active`;
-      const response = await axios.get(url, {
-        headers: { 'x-api-key': ETSY_AUTH_KEY },
-        params: { limit, offset, includes: 'images' },
-      });
+    const url = `${ETSY_API_BASE}/shops/${ETSY_SHOP_ID}/listings/active`;
+    const response = await axios.get(url, {
+      headers,
+      params: {
+        limit: 100,
+        offset: 0,
+        sort_on: 'created',
+        sort_order: 'desc',
+        includes: 'images',
+      },
+    });
 
-      const { results, count } = response.data;
-      if (!results || results.length === 0) break;
-
-      allListings.push(...results);
-      console.log(`  → ${allListings.length} / ${count} ürün çekildi.`);
-
-      if (allListings.length >= count) break;
-      offset += limit;
+    const { results, count } = response.data;
+    totalCount = count || 0;
+    for (const item of (results || [])) {
+      listingsMap.set(item.listing_id, item);
     }
+    console.log(`  → ${listingsMap.size} / ${totalCount} güncel ürün çekildi.`);
 
-    console.log(`✅ Toplam ${allListings.length} aktif ürün bulundu.`);
-    return allListings;
+    const hasUnshared = Array.from(listingsMap.values()).some(
+      (l) => !completedIds.has(l.listing_id)
+    );
+    if (hasUnshared || listingsMap.size >= totalCount) {
+      const result = Array.from(listingsMap.values());
+      console.log(`✅ Paylaşım için ${result.length} aktif ürün hazır.`);
+      return result;
+    }
   } catch (error) {
     console.error('❌ Etsy API hatası:', error.response?.data || error.message);
     return [];
   }
+
+  // 3) İlk 100 güncel ürünün tamamı paylaşılmışsa kalan ürünleri ara
+  console.log('🔄 En güncel 100 ürünün tamamı paylaşılmış, diğer ürünler taranıyor...');
+
+  if (process.env.ETSY_ACCESS_TOKEN) {
+    let offset = 100;
+    try {
+      while (listingsMap.size < totalCount) {
+        const url = `${ETSY_API_BASE}/shops/${ETSY_SHOP_ID}/listings/active`;
+        const response = await axios.get(url, {
+          headers,
+          params: {
+            limit: 100,
+            offset,
+            sort_on: 'created',
+            sort_order: 'desc',
+            includes: 'images',
+          },
+        });
+        const results = response.data?.results || [];
+        if (results.length === 0) break;
+        for (const item of results) listingsMap.set(item.listing_id, item);
+        if (results.some((l) => !completedIds.has(l.listing_id))) break;
+        offset += 100;
+      }
+    } catch (error) {
+      console.warn('⚠️  OAuth sayfalama hatası:', error.response?.data?.error || error.message);
+    }
+  } else {
+    const fallbackSorts = [
+      { sort_on: 'created', sort_order: 'asc' },
+      { sort_on: 'price', sort_order: 'asc' },
+      { sort_on: 'price', sort_order: 'desc' },
+      { sort_on: 'updated', sort_order: 'asc' },
+      { sort_on: 'updated', sort_order: 'desc' },
+    ];
+    for (const sort of fallbackSorts) {
+      if (listingsMap.size >= totalCount) break;
+      try {
+        const url = `${ETSY_API_BASE}/shops/${ETSY_SHOP_ID}/listings/active`;
+        const response = await axios.get(url, {
+          headers,
+          params: {
+            limit: 100,
+            offset: 0,
+            sort_on: sort.sort_on,
+            sort_order: sort.sort_order,
+            includes: 'images',
+          },
+        });
+        const results = response.data?.results || [];
+        for (const item of results) listingsMap.set(item.listing_id, item);
+        if (results.some((l) => !completedIds.has(l.listing_id))) break;
+      } catch (fallbackErr) {
+        console.warn(`⚠️  Alternatif çekim hatası (${sort.sort_on}/${sort.sort_order}):`, fallbackErr.response?.data || fallbackErr.message);
+      }
+    }
+  }
+
+  const allListings = Array.from(listingsMap.values());
+  console.log(`✅ Toplam ${allListings.length} aktif ürün çekildi.`);
+  return allListings;
 }
 
 /**
@@ -889,8 +992,8 @@ async function main() {
     const inProgressCount = sharedProducts.filter((sp) => !sp.completed).length;
     console.log(`   Tamamlanmış: ${completedCount} ürün | Devam eden: ${inProgressCount} ürün`);
 
-    // 2. Etsy'den aktif ürünleri çek
-    const listings = await fetchAllActiveListings();
+    // 2. Etsy'den hedef ürünü çek
+    const listings = await fetchAllActiveListings(sharedProducts);
     if (listings.length === 0) {
       console.log('⚠️  Etsy mağazasında aktif ürün bulunamadı. Çıkılıyor...');
       return;
