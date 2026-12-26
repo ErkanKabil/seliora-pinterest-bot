@@ -483,5 +483,10 @@
     "listing_id": 4605781223,
     "pins_shared": 3,
     "completed": true
+  },
+  {
+    "listing_id": 4605516194,
+    "pins_shared": 1,
+    "completed": false
   }
 ]
